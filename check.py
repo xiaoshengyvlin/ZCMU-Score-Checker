@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """ZCMU 成绩监控器"""
-import json, time, re, base64, threading, smtplib
+import json, time, re, base64, threading, smtplib, sys
 from datetime import datetime
 from email.mime.text import MIMEText
 from pathlib import Path
@@ -8,7 +8,10 @@ import tkinter as tk
 from tkinter import ttk, messagebox
 import requests
 
-BASE_DIR = Path(__file__).resolve().parent
+if getattr(sys, "frozen", False):
+    BASE_DIR = Path(sys.executable).parent
+else:
+    BASE_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = BASE_DIR / "config.json"
 STATE_FILE = BASE_DIR / "state.json"
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
@@ -54,7 +57,7 @@ class App:
         }, ensure_ascii=False, indent=2), encoding="utf-8")
 
     def log(self, msg):
-        self.log_box.insert("end", msg + "\n"); self.log_box.see("end")
+        self.root.after(0, lambda m=msg: self.log_box.insert("end", m + "\n") or self.log_box.see("end"))
 
     def set_busy(self, v):
         self.busy = v; s = "disabled" if v else "normal"
@@ -81,19 +84,52 @@ class App:
                 self.log("[学期] 未找到选项")
                 return
             self.xnm_list, self.xqm_list = xn, xq
-            self.xnm_cb["values"] = [t for t, _ in xn]
-            self.xqm_cb["values"] = [t for t, _ in xq]
-            # 保留用户选择，否则自动选最近学年（2025-2026）和第2学期
-            cur_xn = self.xnm_v.get()
-            cur_xq = self.xqm_v.get()
-            if cur_xn not in [t for t, _ in xn]:
-                tgt = next((t for t, v in xn if v == "2025"), xn[0][0])
-                self.xnm_v.set(tgt)
-            if cur_xq not in [t for t, _ in xq]:
-                self.xqm_v.set(next((t for t, v in xq if v == "12"), xq[0][0] if xq else ""))
-            self.log("[学期] 已加载")
+            self.root.after(0, lambda: self._apply_semesters(xn, xq))
         except Exception as e:
             self.log(f"[学期] 获取失败: {e}")
+
+    def _apply_semesters(self, xn, xq):
+        self.xnm_cb["values"] = [t for t, _ in xn]
+        self.xqm_cb["values"] = [t for t, _ in xq]
+        cur_xn = self.xnm_v.get()
+        cur_xq = self.xqm_v.get()
+        if cur_xn not in [t for t, _ in xn]:
+            tgt = next((t for t, v in xn if v == "2025"), xn[0][0])
+            self.xnm_v.set(tgt)
+        if cur_xq not in [t for t, _ in xq]:
+            self.xqm_v.set(next((t for t, v in xq if v == "12"), xq[0][0] if xq else ""))
+        self.log("[学期] 已加载")
+
+    def _verify_session(self, s):
+        jw = self.cfg.get("jw_url", "http://jwmk.zcmu.edu.cn").rstrip("/")
+        try:
+            r = s.post(jw + "/jwglxt/xtgl/index_cxWdyy.html?localeKey=zh_CN&gnmkdm=index",
+                       headers={"X-Requested-With": "XMLHttpRequest"}, timeout=10, allow_redirects=False)
+            return r.status_code == 200
+        except Exception:
+            return False
+
+    def _login(self, s):
+        if self.login_mode.get() == "cookie":
+            c = self.cookie_v.get().strip()
+            if not c:
+                self.log("[错误] Cookie 为空")
+                return False
+            s.headers["Cookie"] = c
+            ok = self._verify_session(s)
+            self.log("[连接] Cookie " + ("有效" if ok else "无效"))
+            return ok
+        else:
+            sid = self.sid_v.get().strip()
+            pwd = self.pwd_v.get()
+            if not sid or not pwd:
+                self.log("[错误] 学号或密码为空")
+                return False
+            try:
+                return self._cas_login(s, sid, pwd)
+            except Exception as e:
+                self.log(f"[错误] 登录异常: {e}")
+                return False
 
     # ── 连接 ──
     def do_connect(self):
@@ -103,28 +139,7 @@ class App:
 
         def run():
             s = requests.Session(); s.headers["User-Agent"] = UA
-            ok = False
-            if self.login_mode.get() == "cookie":
-                c = self.cookie_v.get().strip()
-                if not c:
-                    self.log("[错误] Cookie 为空")
-                    self.root.after(0, lambda: self.set_busy(False)); return
-                s.headers["Cookie"] = c
-                jw = self.cfg.get("jw_url", "http://jwmk.zcmu.edu.cn").rstrip("/")
-                try:
-                    r = s.post(jw + "/jwglxt/xtgl/index_cxWdyy.html?localeKey=zh_CN&gnmkdm=index",
-                               headers={"X-Requested-With": "XMLHttpRequest"}, timeout=10, allow_redirects=False)
-                    ok = r.status_code == 200
-                except:
-                    self.log("[错误] 网络不通")
-                self.log("[连接] Cookie " + ("有效" if ok else "无效"))
-            else:
-                sid = self.sid_v.get().strip(); pwd = self.pwd_v.get()
-                if not sid or not pwd:
-                    self.log("[错误] 学号或密码为空")
-                    self.root.after(0, lambda: self.set_busy(False)); return
-                ok = self._cas_login(s, sid, pwd)
-
+            ok = self._login(s)
             if ok:
                 self.session = s; self._fetch_semesters()
                 self.root.after(0, lambda: self.status_lbl.configure(text="\u2713 已连接", fg="#059669"))
@@ -157,7 +172,7 @@ class App:
             r = s.post(jw + "/jwglxt/xtgl/index_cxWdyy.html?localeKey=zh_CN&gnmkdm=index",
                        headers={"X-Requested-With": "XMLHttpRequest"}, timeout=10, allow_redirects=False)
             ok = r.status_code == 200
-        except:
+        except Exception:
             ok = False
         self.log("[登录] " + ("成功" if ok else "失败"))
         return ok
@@ -174,8 +189,9 @@ class App:
             jw = self.cfg.get("jw_url", "http://jwmk.zcmu.edu.cn").rstrip("/")
             xn = dict(self.xnm_list).get(self.xnm_v.get(), "2025")
             xq = dict(self.xqm_list).get(self.xqm_v.get(), "12")
-            try:
-                r = self.session.post(
+
+            def _query():
+                return self.session.post(
                     f"{jw}/jwglxt/cjcx/cjcx_cxXsgrcj.html?doType=query&gnmkdm=N305005",
                     data=(f"xnm={xn}&xqm={xq}&sfzgcj=&kcbj=&pkey=&_search=false"
                           f"&nd={int(time.time() * 1000)}&queryModel.showCount=100"
@@ -187,10 +203,27 @@ class App:
                         "Accept": "application/json, text/javascript, */*; q=0.01",
                         "Referer": f"{jw}/jwglxt/cjcx/cjcx_cxDgXscj.html?gnmkdm=N305005&layout=default",
                     }, timeout=15, allow_redirects=False)
-                items = r.json().get("items", [])
+
+            try:
+                items = _query().json().get("items", [])
             except Exception as e:
-                self.log(f"[错误] {e}")
-                self.root.after(0, lambda: self.set_busy(False)); return
+                self.log(f"[查询] 失败: {e}")
+                if self.login_mode.get() == "cookie":
+                    self.log("[查询] Cookie 可能已过期，请重新从浏览器获取")
+                    self.root.after(0, lambda: self.set_busy(False)); return
+                self.log("[查询] 尝试重新登录...")
+                s = requests.Session(); s.headers["User-Agent"] = UA
+                if not self._login(s):
+                    self.log("[查询] 重新登录失败")
+                    self.root.after(0, lambda: self.set_busy(False)); return
+                self.session = s
+                self._fetch_semesters()
+                self.root.after(0, lambda: self.status_lbl.configure(text="\u2713 已连接", fg="#059669"))
+                try:
+                    items = _query().json().get("items", [])
+                except Exception as e2:
+                    self.log(f"[查询] 重试失败: {e2}")
+                    self.root.after(0, lambda: self.set_busy(False)); return
 
             clean = [{k: item.get(k, "") for k in ["kcmc", "cj", "xf", "jd", "ksxz"]}
                      for item in items]
@@ -218,9 +251,12 @@ class App:
             else:
                 self.log("[基线] 首次建立")
 
-            STATE_FILE.write_text(json.dumps(
-                {"scores": clean, "last_check": datetime.now().strftime("%Y-%m-%d %H:%M:%S")},
-                ensure_ascii=False, indent=2), encoding="utf-8")
+            try:
+                STATE_FILE.write_text(json.dumps(
+                    {"scores": clean, "last_check": datetime.now().strftime("%Y-%m-%d %H:%M:%S")},
+                    ensure_ascii=False, indent=2), encoding="utf-8")
+            except Exception as e:
+                self.log(f"[存储] 写入失败: {e}")
             self.root.after(0, lambda: self.set_busy(False))
 
         threading.Thread(target=run, daemon=True).start()
@@ -240,7 +276,7 @@ class App:
             if scores:
                 self._show_scores(scores)
                 self.log(f"[历史] 已加载 {len(scores)} 条记录")
-        except:
+        except Exception:
             pass
 
     # ── 邮件 ──
@@ -285,9 +321,9 @@ class App:
             self.log("[定时] 已停止"); return
         try:
             mins = int(self.timer_min.get())
-            if mins <= 0: raise ValueError
-        except:
-            messagebox.showwarning("错误", "请输入有效分钟数"); return
+            if mins < 15: raise ValueError
+        except Exception:
+            messagebox.showwarning("错误", "请输入不小于 15 的分钟数"); return
         self.timer_count = 0; self.timer_mins = mins; self._tick_id = None
         self.timer_remaining = mins * 60
         self.log(f"[定时] 每 {mins} 分钟"); self.timer_btn.configure(text="\u25a0 停止", bg="#dc2626", fg="#fff")
@@ -298,18 +334,23 @@ class App:
         m, s = divmod(self.timer_remaining, 60)
         self.countdown_lbl.configure(text=f"  {m}:{s:02d}")
         if self.timer_remaining <= 0:
-            self.timer_count += 1
-            self.log(f"[定时] 第 {self.timer_count} 次查询")
-            if not self.busy: self.do_query(notify=True)
-            self.timer_remaining = self.timer_mins * 60
-        self.timer_remaining -= 1
+            if not self.busy:
+                self.timer_count += 1
+                self.log(f"[定时] 第 {self.timer_count} 次查询")
+                self.do_query(notify=True)
+                self.timer_remaining = self.timer_mins * 60
+        else:
+            self.timer_remaining -= 1
         self._tick_id = self.root.after(1000, self._tick)
 
     # ── UI ──
     def _init_icon(self):
-        ico = BASE_DIR / "icon.ico"
-        if ico.exists():
-            self.root.iconbitmap(str(ico))
+        if getattr(sys, "frozen", False):
+            self.root.iconbitmap(sys.executable)
+        else:
+            ico = BASE_DIR / "icon.ico"
+            if ico.exists():
+                self.root.iconbitmap(str(ico))
 
     def setup_ui(self):
         style = ttk.Style(); style.theme_use("clam")
